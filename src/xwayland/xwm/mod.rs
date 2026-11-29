@@ -404,6 +404,7 @@ pub struct X11Wm {
     client_scale: Arc<AtomicF64>,
     screen: Screen,
     wm_window: X11Window,
+    active_window: Option<X11Window>,
     atoms: Atoms,
     xsettings: XSettings,
     randr_primary: u32,
@@ -769,8 +770,7 @@ impl X11Wm {
                     .event_mask(
                         EventMask::SUBSTRUCTURE_REDIRECT
                             | EventMask::SUBSTRUCTURE_NOTIFY
-                            | EventMask::PROPERTY_CHANGE
-                            | EventMask::FOCUS_CHANGE,
+                            | EventMask::PROPERTY_CHANGE,
                     )
                     // and also set a default root cursor in case downstream doesn't
                     .cursor(cursor.cursor()),
@@ -896,6 +896,7 @@ impl X11Wm {
             xsettings,
             randr_primary,
             wm_window: win,
+            active_window: None,
             _xfixes_data,
             clipboard,
             primary,
@@ -924,6 +925,39 @@ impl X11Wm {
     /// Id of this X11 WM
     pub fn id(&self) -> XwmId {
         self.id
+    }
+
+    /// Publish the managed X11 toplevel selected by the compositor's keyboard seat.
+    ///
+    /// Pass `None` for native focus or when the seat has no focus. Core X11
+    /// FocusIn/FocusOut can describe descendants, the root, or a temporary grab
+    /// and do not modify this property.
+    pub fn set_active_window(&mut self, surface: Option<&X11Surface>) -> Result<(), ConnectionError> {
+        let active = surface.and_then(|mut surface| {
+            for _ in 0..self.windows.len() {
+                if surface.xwm_id() != Some(self.id) || !surface.is_mapped() || !surface.alive() {
+                    return None;
+                }
+                if !surface.is_override_redirect() {
+                    return Some(surface.window_id());
+                }
+                let owner = surface.is_transient_for()?;
+                surface = self.windows.iter().find(|window| window.window_id() == owner)?;
+            }
+            None
+        });
+        if self.active_window != active {
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                self.screen.root,
+                self.atoms._NET_ACTIVE_WINDOW,
+                AtomEnum::WINDOW,
+                &[active.unwrap_or(x11rb::NONE)],
+            )?;
+            self.conn.flush()?;
+            self.active_window = active;
+        }
+        Ok(())
     }
 
     /// Raises a window in the internal X11 state
@@ -1396,7 +1430,8 @@ where
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);
-    let _guard = xwm.span.enter();
+    let span = xwm.span.clone();
+    let _guard = span.enter();
     let conn = xwm.conn.clone();
 
     let mut should_ignore = false;
@@ -1676,6 +1711,9 @@ where
             }
         }
         Event::UnmapNotify(n) => {
+            if xwm.active_window == Some(n.window) {
+                xwm.set_active_window(None)?;
+            }
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
                 xwm.client_list.retain(|w| *w != surface.window_id());
                 xwm.client_list_stacking.retain(|w| *w != surface.window_id());
@@ -1720,6 +1758,9 @@ where
             }
         }
         Event::DestroyNotify(n) => {
+            if xwm.active_window == Some(n.window) {
+                xwm.set_active_window(None)?;
+            }
             if let Some(selection) = if xwm.clipboard.incoming.iter().any(|t| t.window == n.window)
                 || xwm
                     .clipboard
@@ -2233,24 +2274,6 @@ where
                     state.property_notify(xwm_id, surface, property);
                 }
             }
-        }
-        Event::FocusIn(n) => {
-            conn.change_property32(
-                PropMode::REPLACE,
-                xwm.screen.root,
-                xwm.atoms._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                &[n.event],
-            )?;
-        }
-        Event::FocusOut(n) => {
-            conn.change_property32(
-                PropMode::REPLACE,
-                xwm.screen.root,
-                xwm.atoms._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                &[n.event],
-            )?;
         }
         Event::ClientMessage(msg) => {
             if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
