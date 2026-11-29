@@ -36,7 +36,7 @@ use x11rb::{
     wrapper::ConnectionExt,
 };
 
-use super::{send_configure_notify, X11Wm, XwmId};
+use super::{send_configure_notify, FocusTimestamp, X11Wm, XwmId};
 
 /// X11 window managed by an [`X11Wm`](super::X11Wm)
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct X11Surface {
     client_scale: Option<Arc<AtomicF64>>,
     window: X11Window,
     conn: Weak<RustConnection>,
+    focus_timestamp: Weak<FocusTimestamp>,
     atoms: super::Atoms,
     pub(crate) state: Arc<Mutex<SharedSurfaceState>>,
     user_data: Arc<UserDataMap>,
@@ -172,6 +173,7 @@ impl X11Surface {
             client_scale: xwm.map(|wm| wm.client_scale.clone()),
             window,
             conn,
+            focus_timestamp: xwm.map_or_else(Weak::new, |wm| Arc::downgrade(&wm.focus_timestamp)),
             atoms,
             state: Arc::new(Mutex::new(SharedSurfaceState {
                 alive: true,
@@ -1011,25 +1013,25 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
 
         if let Some(conn) = self.conn.upgrade() {
             if set_input_focus {
+                tracing::trace!(target = self.window, "SetInputFocus on keyboard enter");
                 if let Err(err) = conn.set_input_focus(InputFocus::NONE, self.window, x11rb::CURRENT_TIME) {
                     warn!("Unable to set focus for X11Surface ({:?}): {}", self.window, err);
                 }
             }
 
             if send_take_focus {
-                let event = ClientMessageEvent::new(
-                    32,
-                    self.window,
-                    self.atoms.WM_PROTOCOLS,
-                    [self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME, 0, 0, 0],
-                );
-                if let Err(err) = conn.send_event(false, self.window, EventMask::NO_EVENT, event) {
+                // Seat focus can be driven by Wayland input, mapping, or compositor
+                // navigation. Ask the X server for the time of this focus request.
+                if let Some(timestamp) = self.focus_timestamp.upgrade() {
+                    if let Err(err) = timestamp.request(&conn, self.window) {
+                        warn!(window = self.window, %err, "Unable to request WM_TAKE_FOCUS timestamp");
+                    }
+                } else {
                     warn!(
-                        "Unable to send take focus event for X11Surface ({:?}): {}",
-                        self.window, err
+                        window = self.window,
+                        "WM_TAKE_FOCUS requires an XWM timestamp source"
                     );
                 }
-                let _ = conn.flush();
             }
 
             let _ = conn.flush();
@@ -1041,9 +1043,17 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
     }
 
     fn leave(&self, seat: &Seat<D>, data: &mut D, serial: Serial) {
+        if let Some(timestamp) = self.focus_timestamp.upgrade() {
+            timestamp.cancel(self.window);
+        }
         if self.input_mode() == InputMode::None {
             return;
         } else if let Some(conn) = self.conn.upgrade() {
+            tracing::trace!(
+                target = x11rb::NONE,
+                previous = self.window,
+                "SetInputFocus on keyboard leave"
+            );
             if let Err(err) = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME) {
                 warn!("Unable to unfocus X11Surface ({:?}): {}", self.window, err);
             }
