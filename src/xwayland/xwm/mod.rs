@@ -110,7 +110,7 @@ use std::{
         io::{AsFd, BorrowedFd, OwnedFd},
         net::UnixStream,
     },
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 use tracing::{debug, debug_span, error, info, trace, warn};
 use wayland_server::Resource;
@@ -125,11 +125,11 @@ use x11rb::{
         render::{ConnectionExt as _, CreatePictureAux, PictureWrapper},
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
-            Atom, AtomEnum, ChangeWindowAttributesAux, ConfigWindow, ConfigureNotifyEvent,
-            ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, CursorWrapper, EventMask,
-            FontWrapper, GcontextWrapper, GetPropertyReply, ImageFormat, PixmapWrapper, PropMode, Property,
-            QueryExtensionReply, Screen, SelectionNotifyEvent, SelectionRequestEvent, StackMode, WindowClass,
-            CONFIGURE_NOTIFY_EVENT, SELECTION_NOTIFY_EVENT,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
+            ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux,
+            CursorWrapper, EventMask, FontWrapper, GcontextWrapper, GetPropertyReply, ImageFormat,
+            PixmapWrapper, PropMode, Property, QueryExtensionReply, Screen, SelectionNotifyEvent,
+            SelectionRequestEvent, StackMode, WindowClass, CONFIGURE_NOTIFY_EVENT, SELECTION_NOTIFY_EVENT,
         },
         Event,
     },
@@ -159,6 +159,7 @@ mod atoms {
 
             // private
             _SMITHAY_CLOSE_CONNECTION,
+            _SMITHAY_FOCUS_TIMESTAMP,
 
             // data formats
             UTF8_STRING,
@@ -405,6 +406,7 @@ pub struct X11Wm {
     screen: Screen,
     wm_window: X11Window,
     active_window: Option<X11Window>,
+    focus_timestamp: Arc<FocusTimestamp>,
     atoms: Atoms,
     xsettings: XSettings,
     randr_primary: u32,
@@ -424,6 +426,40 @@ pub struct X11Wm {
     client_list_stacking: Vec<X11Window>,
 
     span: tracing::Span,
+}
+
+// X11 does not accept Wayland serials or input clock values as timestamps.
+#[derive(Debug)]
+struct FocusTimestamp {
+    window: X11Window,
+    atom: Atom,
+    pending: Mutex<Option<(u16, X11Window)>>,
+}
+
+impl FocusTimestamp {
+    fn request(&self, conn: &RustConnection, target: X11Window) -> Result<(), ConnectionError> {
+        let mut pending = self.pending.lock().unwrap();
+        let cookie =
+            conn.change_property8(PropMode::APPEND, self.window, self.atom, AtomEnum::STRING, &[])?;
+        *pending = Some((cookie.sequence_number() as u16, target));
+        conn.flush()
+    }
+
+    fn cancel(&self, target: X11Window) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.is_some_and(|(_, window)| window == target) {
+            *pending = None;
+        }
+    }
+
+    fn take(&self, sequence: u16) -> Option<X11Window> {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.is_some_and(|(request, _)| request == sequence) {
+            pending.take().map(|(_, target)| target)
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for X11Wm {
@@ -793,7 +829,7 @@ impl X11Wm {
             0,
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
-            &Default::default(),
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
         )?;
         conn.set_selection_owner(win, atoms.WM_S0, x11rb::CURRENT_TIME)?;
         conn.set_selection_owner(win, atoms._NET_WM_CM_S0, x11rb::CURRENT_TIME)?;
@@ -897,6 +933,11 @@ impl X11Wm {
             randr_primary,
             wm_window: win,
             active_window: None,
+            focus_timestamp: Arc::new(FocusTimestamp {
+                window: win,
+                atom: atoms._SMITHAY_FOCUS_TIMESTAMP,
+                pending: Mutex::new(None),
+            }),
             _xfixes_data,
             clipboard,
             primary,
@@ -2164,6 +2205,31 @@ where
             } else {
                 // selection was denied
                 send_selection_notify_resp(&conn, &n, false)?;
+            }
+        }
+        Event::PropertyNotify(n)
+            if n.window == xwm.wm_window && n.atom == xwm.atoms._SMITHAY_FOCUS_TIMESTAMP =>
+        {
+            if n.response_type & 0x80 == 0 && n.state == Property::NEW_VALUE {
+                if let Some(target) = xwm.focus_timestamp.take(n.sequence) {
+                    if n.time == x11rb::CURRENT_TIME {
+                        // The 32-bit server clock can wrap through the reserved value.
+                        xwm.focus_timestamp.request(&conn, target)?;
+                    } else if xwm
+                        .windows
+                        .iter()
+                        .any(|window| window.window_id() == target && window.is_mapped() && window.alive())
+                    {
+                        let message = ClientMessageEvent::new(
+                            32,
+                            target,
+                            xwm.atoms.WM_PROTOCOLS,
+                            [xwm.atoms.WM_TAKE_FOCUS, n.time, 0, 0, 0],
+                        );
+                        conn.send_event(false, target, EventMask::NO_EVENT, message)?;
+                        trace!(target, timestamp = n.time, "Sent WM_TAKE_FOCUS");
+                    }
+                }
             }
         }
         Event::PropertyNotify(n) => {
