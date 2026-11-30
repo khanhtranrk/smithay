@@ -13,6 +13,8 @@ use super::{SelectionHandler, SelectionTarget};
 /// The data is shared across primary, data device, and data control selections.
 pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
+    data_control_suspended: bool,
+    data_control_epoch: u64,
     clipboard_selection: Option<OfferReplySource<U>>,
     clipboard_selection_focus: Option<Client>,
     primary_selection: Option<OfferReplySource<U>>,
@@ -23,6 +25,26 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     /// Create a new [`SeatData`] with empty selections and without focusing any client.
     pub fn new() -> Self {
         Default::default()
+    }
+
+    pub fn data_control_epoch(&self) -> Option<u64> {
+        (!self.data_control_suspended).then_some(self.data_control_epoch)
+    }
+
+    pub fn set_data_control_suspended<D>(&mut self, dh: &DisplayHandle, suspended: bool)
+    where
+        D: SelectionHandler<SelectionUserData = U> + 'static,
+    {
+        if self.data_control_suspended == suspended {
+            return;
+        }
+        self.data_control_suspended = suspended;
+        if suspended {
+            self.data_control_epoch += 1;
+        } else {
+            self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, true);
+            self.send_selection::<D>(dh, SelectionTarget::Primary, None, true);
+        }
     }
 
     pub fn retain_devices<F: FnMut(&SelectionDevice) -> bool>(&mut self, retain: F) {
@@ -168,11 +190,12 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                 SelectionDevice::Primary(_) => ty == SelectionTarget::Primary,
                 SelectionDevice::WlrDataControl(data_control) => {
                     // Primary selection is available for data control only since v2.
-                    update_data_control
+                    !self.data_control_suspended
+                        && update_data_control
                         && (data_control.version() >= EVT_PRIMARY_SELECTION_SINCE
                             || ty != SelectionTarget::Primary)
                 }
-                SelectionDevice::ExtDataControl(_) => update_data_control,
+                SelectionDevice::ExtDataControl(_) => !self.data_control_suspended && update_data_control,
             })
         {
             // Data control doesn't require focus and should always get selection updates, unless
@@ -215,7 +238,13 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                         None => continue,
                     };
 
-                    let offer = SelectionOffer::new::<D>(dh, device, client_id, selection.clone());
+                    let offer = SelectionOffer::new::<D>(
+                        dh,
+                        device,
+                        client_id,
+                        selection.clone(),
+                        self.data_control_epoch,
+                    );
 
                     device.offer(&offer);
 
@@ -237,6 +266,8 @@ impl<U: Clone + Send + Sync + 'static> Default for SeatData<U> {
     fn default() -> Self {
         Self {
             known_devices: Vec::new(),
+            data_control_suspended: false,
+            data_control_epoch: 0,
             clipboard_selection: None,
             clipboard_selection_focus: None,
             primary_selection: None,

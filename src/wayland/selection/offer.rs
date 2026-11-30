@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use crate::input::Seat;
 
 use super::device::{DataDeviceKind, SelectionDevice};
 use super::private::selection_dispatch;
+use super::seat_data::SeatData;
 use super::source::{CompositorSelectionProvider, SelectionSourceProvider};
 use super::SelectionHandler;
 
@@ -70,6 +72,7 @@ impl SelectionOffer {
         device: &SelectionDevice,
         client_id: ClientId,
         data: OfferReplySource<D::SelectionUserData>,
+        data_control_epoch: u64,
     ) -> Self
     where
         D: SelectionHandler + 'static,
@@ -80,6 +83,7 @@ impl SelectionOffer {
         let device_kind = device.device_kind();
         let data = Arc::new(OfferReplyData {
             device_kind,
+            data_control_epoch,
             seat: device.seat(),
             source: data,
         });
@@ -115,6 +119,7 @@ impl SelectionOffer {
 
 struct OfferReplyData<U: Clone + Send + Sync + 'static> {
     device_kind: DataDeviceKind,
+    data_control_epoch: u64,
     source: OfferReplySource<U>,
     seat: WlSeat,
 }
@@ -173,6 +178,18 @@ where
                 }
             }
         };
+
+        if matches!(
+            self.device_kind,
+            DataDeviceKind::WlrDataControl | DataDeviceKind::ExtDataControl
+        ) && Seat::<D>::from_resource(&self.seat).and_then(|seat| {
+            seat.user_data()
+                .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                .and_then(|data| data.borrow().data_control_epoch())
+        }) != Some(self.data_control_epoch)
+        {
+            return None;
+        }
 
         if !self.source.contains_mime_type(&mime_type) {
             debug!("Denying a {object_name}.receive with invalid mime type");

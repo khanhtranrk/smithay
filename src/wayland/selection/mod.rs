@@ -108,3 +108,23 @@ pub(crate) mod private {
 
     pub(crate) use selection_dispatch;
 }
+
+/// Suspend data-control reads, writes, and selection announcements on a seat.
+/// Resuming advertises the current selections. Offers issued before suspension
+/// remain invalid. File descriptors already passed to clients are unaffected.
+pub fn set_data_control_suspended<D: SelectionHandler + 'static>(
+    dh: &wayland_server::DisplayHandle,
+    seat: &Seat<D>,
+    suspended: bool,
+) {
+    use seat_data::SeatData;
+    use std::cell::RefCell;
+
+    seat.user_data()
+        .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+    seat.user_data()
+        .get::<RefCell<SeatData<D::SelectionUserData>>>()
+        .unwrap()
+        .borrow_mut()
+        .set_data_control_suspended::<D>(dh, suspended);
+}
