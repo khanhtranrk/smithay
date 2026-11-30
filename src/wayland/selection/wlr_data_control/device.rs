@@ -43,6 +43,18 @@ where
             None => return,
         };
 
+        if matches!(
+            request,
+            zwlr_data_control_device_v1::Request::SetSelection { .. }
+                | zwlr_data_control_device_v1::Request::SetPrimarySelection { .. }
+        ) && seat
+            .user_data()
+            .get::<RefCell<SeatData<D::SelectionUserData>>>()
+            .is_some_and(|data| data.borrow().data_control_epoch().is_none())
+        {
+            return;
+        }
+
         match request {
             zwlr_data_control_device_v1::Request::SetSelection { source, .. } => {
                 seat.user_data()
