@@ -171,7 +171,7 @@ use crate::{
     },
     output::OutputModeSource,
     utils::{Buffer as BufferCoords, DevPath, Physical, Point, Rectangle, Scale, Size, Transform},
-    wayland::{shm, single_pixel_buffer},
+    wayland::{dmabuf::get_dmabuf, shm, single_pixel_buffer},
 };
 
 use super::{
@@ -1016,6 +1016,47 @@ where
     }
 }
 
+fn allows_opaque_ab30_alias(flags: FrameFlags, swapchain: DrmFormat, framebuffer: DrmFormat) -> bool {
+    flags.contains(
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_OPAQUE_AB30,
+    ) && swapchain.code == DrmFourcc::Abgr2101010
+        && framebuffer.code == DrmFourcc::Xbgr2101010
+        && matches!(framebuffer.modifier, DrmModifier::Linear | DrmModifier::Invalid)
+}
+
+fn opaque_ab30_alias_eligible<B: Buffer, F: Framebuffer>(
+    flags: FrameFlags,
+    swapchain: DrmFormat,
+    candidate: &ElementPlaneConfig<'_, B, F>,
+    output: Rectangle<i32, Physical>,
+    output_transform: Transform,
+    opaque_regions: impl FnOnce() -> crate::backend::renderer::utils::OpaqueRegions<i32, Physical>,
+) -> bool {
+    let properties = &candidate.properties;
+    if !allows_opaque_ab30_alias(flags, swapchain, properties.format)
+        || candidate.geometry != output
+        || output_transform != Transform::Normal
+        || properties.transform != Transform::Normal
+        || properties.alpha != 1.0
+    {
+        return false;
+    }
+
+    let ScanoutBuffer::Wayland(buffer) = &candidate.buffer.buffer else {
+        return false;
+    };
+    let Ok(dmabuf) = get_dmabuf(buffer) else {
+        return false;
+    };
+    let size = dmabuf.size();
+    dmabuf.format().code == DrmFourcc::Abgr2101010
+        && dmabuf.format().modifier == DrmModifier::Linear
+        && properties.src == Rectangle::from_size(size).to_f64()
+        && (size.w, size.h) == (output.size.w, output.size.h)
+        && Rectangle::subtract_rects_many_in_place(vec![Rectangle::from_size(output.size)], opaque_regions())
+            .is_empty()
+}
+
 bitflags::bitflags! {
     /// Possible flags for a DMA buffer
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1032,6 +1073,9 @@ bitflags::bitflags! {
         const ALLOW_CURSOR_PLANE_SCANOUT = 8;
         /// Return `EmptyFrame`, if only the cursor plane would have been updated
         const SKIP_CURSOR_ONLY_UPDATES = 16;
+        /// Also accept a fully opaque, unscaled AB30/LINEAR DMA-BUF exported as XB30
+        /// for an AB30 swapchain. Requires ALLOW_PRIMARY_PLANE_SCANOUT.
+        const ALLOW_PRIMARY_PLANE_SCANOUT_OPAQUE_AB30 = 32;
         /// Allow to realize the frame by assigning elements on any plane
         const ALLOW_SCANOUT = Self::ALLOW_PRIMARY_PLANE_SCANOUT.bits() | Self::ALLOW_OVERLAY_PLANE_SCANOUT.bits() | Self::ALLOW_CURSOR_PLANE_SCANOUT.bits();
         /// Safe default set of flags
@@ -2950,8 +2994,17 @@ where
             .expect("We have a buffer for the primary plane")
             .buffer
         {
+            let framebuffer = element_config.properties.format;
             if !frame_flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY)
-                && slot.format() != element_config.properties.format
+                && slot.format() != framebuffer
+                && !opaque_ab30_alias_eligible(
+                    frame_flags,
+                    slot.format(),
+                    &element_config,
+                    output_geometry,
+                    output_transform,
+                    || element.opaque_regions(scale),
+                )
             {
                 trace!(
                     "failed to assign element {:?} to primary {:?}, format doesn't match",
@@ -4423,4 +4476,49 @@ fn drm_compositor_is_send() {
 
     is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
     );
+}
+
+#[cfg(test)]
+mod primary_format_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_alias_is_directional_and_requires_both_flags() {
+        let enabled = FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_OPAQUE_AB30;
+        let format = |code| DrmFormat {
+            code,
+            modifier: DrmModifier::Linear,
+        };
+        let ab30 = format(DrmFourcc::Abgr2101010);
+        let xb30 = format(DrmFourcc::Xbgr2101010);
+        assert!(allows_opaque_ab30_alias(enabled, ab30, xb30));
+        assert!(allows_opaque_ab30_alias(
+            enabled,
+            ab30,
+            DrmFormat {
+                modifier: DrmModifier::Invalid,
+                ..xb30
+            }
+        ));
+        assert!(!allows_opaque_ab30_alias(enabled, xb30, ab30));
+        assert!(!allows_opaque_ab30_alias(
+            enabled,
+            ab30,
+            format(DrmFourcc::Xrgb8888)
+        ));
+        assert!(!allows_opaque_ab30_alias(
+            enabled,
+            ab30,
+            DrmFormat {
+                modifier: DrmModifier::IntelXTile,
+                ..xb30
+            }
+        ));
+        assert!(!allows_opaque_ab30_alias(FrameFlags::DEFAULT, ab30, xb30));
+        assert!(!allows_opaque_ab30_alias(
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_OPAQUE_AB30,
+            ab30,
+            xb30
+        ));
+    }
 }
