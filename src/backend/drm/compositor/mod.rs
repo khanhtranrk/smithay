@@ -4536,7 +4536,7 @@ mod primary_format_tests {
             enabled,
             ab30,
             DrmFormat {
-                modifier: DrmModifier::IntelXTile,
+                modifier: DrmModifier::I915_x_tiled,
                 ..xb30
             }
         ));
